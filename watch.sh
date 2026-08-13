@@ -50,11 +50,15 @@ state_set() {
   mv "$tmp" "$STATE_FILE"
 }
 
-# review-requested な PR を "owner/repo<TAB>num" で返す
+# review-requested な PR を "owner/repo<TAB>num" で返す。
+# user-review-requested は個人宛依頼のみ（review-requested だと所属チーム宛も拾う）。
+# draft は除外する。draft 中に個別指定されても ready for review になるまで検知せず、
+# ready 後の初回ポーリングで state.tsv 未記録の新規として検知される。
 list_requested_prs() {
-  gh search prs --review-requested=@me --state=open \
+  gh search prs --state=open --draft=false \
     --json number,repository \
-    --jq '.[] | "\(.repository.nameWithOwner)\t\(.number)"' 2>/dev/null
+    --jq '.[] | "\(.repository.nameWithOwner)\t\(.number)"' \
+    -- "user-review-requested:@me" 2>/dev/null
 }
 
 # state.tsv から days 日より古いタイムスタンプの行を削除する。
@@ -129,6 +133,10 @@ case "$cmd" in
     ;;
 
   seed|poll)
+    # prune が削除する古さの依頼は、記録しても即消えて毎回再オープンされる
+    # （オープンなまま依頼だけ古い PR で無限ループ）ため、開く前に除外する。
+    stale_cutoff=$(date -u -v-${PRUNE_DAYS:-30}d '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null) \
+      || stale_cutoff=$(date -u -d "${PRUNE_DAYS:-30} days ago" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)
     prs=$(list_requested_prs)
     if [[ -z "$prs" ]]; then
       log "review-requested な PR はありません"
@@ -147,6 +155,10 @@ case "$cmd" in
         continue
       fi
       key="${nwo}#${num}"
+      if [[ -n "$stale_cutoff" && "$latest" < "$stale_cutoff" ]]; then
+        log "${key}: 依頼が古い（${latest} < ${stale_cutoff}）ためスキップ"
+        continue
+      fi
       seen=$(state_get "$key")
       if [[ "$latest" == "$seen" ]]; then
         continue  # 変化なし → 対象外
